@@ -40,6 +40,9 @@ enum MangaTranslationOutcome: Sendable {
 actor ConcurrencyGate {
     static let visionOCR = ConcurrencyGate(limit: 2)
     static let typesetRender = ConcurrencyGate(limit: 2)
+    /// 阅读器整页解码闸门：最多 2 路同时做 ImageIO 解码。
+    /// 预取一批 5~8 页时若同时解码，每张长条图可占 20~40MB，瞬时峰值足以把内存顶爆。
+    static let readerDecode = ConcurrencyGate(limit: 2)
 
     private let limit: Int
     private var active = 0

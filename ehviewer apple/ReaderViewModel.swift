@@ -132,6 +132,10 @@ class ReaderViewModel {
     var imageURLs: [Int: String] = [:]
     /// 已解码的图片 (Observable 层，触发 SwiftUI 刷新)
     var cachedImages: [Int: PlatformImage] = [:]
+    /// 收到系统内存警告后进入「省内存模式」：缩小预取窗口与常驻预算
+    @ObservationIgnored private(set) var memoryPressureMode = false
+    /// 阅读器退出后置位 —— 所有在途任务看到它就尽快结束，不再往缓存里写图
+    @ObservationIgnored private(set) var isTornDown = false
     var errorPages: Set<Int> = []
     var errorMessages: [Int: String] = [:]
     var retryingPages: [Int: Int] = [:]
@@ -193,17 +197,17 @@ class ReaderViewModel {
         
         let cacheLimitMB: Int
         if memoryGB < 4 {
-            cacheLimitMB = 80   // iPhone SE, 低端设备
+            cacheLimitMB = 60   // iPhone SE, 低端设备
         } else if memoryGB < 6 {
-            cacheLimitMB = 150  // iPhone 15 等中端
+            cacheLimitMB = 100  // iPhone 15 等中端
         } else if memoryGB < 8 {
-            cacheLimitMB = 250  // iPhone 15 Pro, iPad
+            cacheLimitMB = 160  // iPhone 15 Pro, iPad
         } else {
-            cacheLimitMB = 400  // Mac, 高端 iPad
+            cacheLimitMB = 240  // Mac, 高端 iPad
         }
         
         cache.totalCostLimit = cacheLimitMB * 1024 * 1024
-        cache.countLimit = min(40, cacheLimitMB / 5) // 每张约 5MB 估算
+        cache.countLimit = min(32, cacheLimitMB / 5) // 每张约 5MB 估算
         return cache
     }()
 
@@ -242,11 +246,32 @@ class ReaderViewModel {
     /// 本地页文件总量（探测时超过门槛就提前停在门槛之上，不必精确）
     private(set) var totalLocalFileBytes = 0
 
-    /// 常驻解码字节上限：整本模式按物理内存放宽（1/4，最多 2.5GB）。
+    /// 整本加载模式的解码字节上限。
+    ///
+    /// 旧实现用 `物理内存/4`（12GB 设备上高达 2.5GB），这有两个致命问题：
+    /// 1. 加上 SwiftUI/UIKit 的渲染纹理、ImageIO 临时缓冲，整机内存很快触顶，
+    ///    系统在高压下让纹理/解码失败 —— 表现就是已下载的页「闪一下然后变黑」；
+    /// 2. 一旦旧的阅读器没被及时销毁，多本漫画叠加直接把进程撑到 Jetsam 闪退。
+    /// 因此整本模式只按物理内存的 1/12 放宽，并设 192MB ~ 768MB 的硬上下限。
+    nonisolated static func wholeComicRetainedLimit(physicalMemory: UInt64) -> Int {
+        let floor = 192 * 1024 * 1024
+        let ceil = 768 * 1024 * 1024
+        return min(max(Int(physicalMemory / 12), floor), ceil)
+    }
+
+    /// 常驻解码字节上限：整本模式按物理内存适度放宽，但始终有硬上限。
     private var retainedCostLimit: Int {
-        guard loadsEntireComic else { return Self.defaultRetainedCostLimit }
-        let quarter = Int(ProcessInfo.processInfo.physicalMemory / 4)
-        return min(max(Self.defaultRetainedCostLimit, quarter), 2_500 * 1024 * 1024)
+        let base: Int
+        if loadsEntireComic {
+            base = Self.wholeComicRetainedLimit(physicalMemory: ProcessInfo.processInfo.physicalMemory)
+        } else {
+            base = Self.defaultRetainedCostLimit
+        }
+        // 系统已经告过内存警告：收紧常驻，优先保证当前页能正常渲染
+        if memoryPressureMode {
+            return min(base, 160 * 1024 * 1024)
+        }
+        return base
     }
 
     /// 当前常驻解码字节（用于判断「还塞不塞得下」）
@@ -256,6 +281,26 @@ class ReaderViewModel {
             total += Self.decodedCost(of: image)
         }
         return total
+    }
+
+    /// 带并发闸门的本地解码（最多 2 路同时解码，避免 8 路预取同时分配巨量像素内存）
+    nonisolated private static func decodeLocalImageGated(at fileURL: URL) async -> PlatformImage? {
+        await ConcurrencyGate.readerDecode.acquire()
+        let image = await Task.detached(priority: .userInitiated) {
+            Self.decodeLocalImage(at: fileURL)
+        }.value
+        await ConcurrencyGate.readerDecode.release()
+        return image
+    }
+
+    /// 带并发闸门的 Data 解码
+    nonisolated private static func decodeDownsampledImageGated(data: Data) async -> PlatformImage? {
+        await ConcurrencyGate.readerDecode.acquire()
+        let image = await Task.detached(priority: .userInitiated) {
+            Self.downsampledImage(data: data)
+        }.value
+        await ConcurrencyGate.readerDecode.release()
+        return image
     }
 
     /// 降采样解码: 用 ImageIO 在解码阶段限制像素尺寸，而非先全量解码再缩放
@@ -689,6 +734,69 @@ class ReaderViewModel {
         localFileURLs.removeAll()
     }
 
+    // MARK: - Teardown / 内存回收
+
+    /// 阅读器退出时调用：取消后台预取、清空所有已解码图片与静态缓存。
+    ///
+    /// 旧实现只在 `cleanupReader` 里停掉了定时器和翻译，**没有取消 `preloadTask`**。
+    /// 整本加载模式下，用户退出后旧的 ViewModel 仍会继续把整本漫画解码完，
+    /// 并一直持有 2GB 级的 `cachedImages`；连续看几本就会叠加多份，最终 Jetsam 闪退，
+    /// 或内存高压下系统渲染失败出现黑页/闪烁后变黑。这里必须把尾巴收干净。
+    func tearDown() {
+        guard !isTornDown else { return }
+        isTornDown = true
+        preloadTask?.cancel()
+        preloadTask = nil
+        lastPreloadAnchor = nil
+
+        cachedImages.removeAll()
+        imageURLs.removeAll()
+        errorPages.removeAll()
+        errorMessages.removeAll()
+        retryingPages.removeAll()
+        downloadProgress.removeAll()
+        retryGeneration.removeAll()
+        loadingPages.removeAll()
+        downloadingImages.removeAll()
+        pTokens.removeAll()
+        showKeys.removeAll()
+        skipHathKeys.removeAll()
+        usedSkipHathKeys.removeAll()
+        downloadDir = nil
+        localFileURLs.removeAll()
+        loadsEntireComic = false
+        totalLocalFileBytes = 0
+
+        // 静态 NSCache 不随 ViewModel 释放，必须显式清
+        Self.imageCache.removeAllObjects()
+    }
+
+    /// 收到系统内存警告：立即释放非当前页的解码缓存，并重新解码当前页。
+    ///
+    /// 内存高压时已渲染的页面可能变黑/被系统回收，只清缓存不重载的话，
+    /// 用户看到的还是黑页，只能杀进程重开；这里主动重载当前页实现自愈。
+    func handleMemoryWarning() {
+        guard !isTornDown else { return }
+        memoryPressureMode = true
+        preloadTask?.cancel()
+        preloadTask = nil
+        Self.imageCache.removeAllObjects()
+
+        let page = currentPage
+        cachedImages.removeAll()
+        errorPages.remove(page)
+        errorMessages.removeValue(forKey: page)
+
+        Task { [weak self] in
+            guard let self, !self.isTornDown else { return }
+            if self.imageURLs[page] == nil {
+                await self.loadPage(page)
+            }
+            guard !self.isTornDown else { return }
+            await self.downloadImageData(page)
+        }
+    }
+
     // MARK: - Setup (Fix D-1, B-1: 从 DownloadManager 查询真实下载状态，不再信任调用方传入的 Bool)
 
     /// 检查本地下载目录 — 替代旧的硬编码 `isDownloaded` + `gid-token` 路径
@@ -830,6 +938,7 @@ class ReaderViewModel {
     // MARK: - Page Loading
 
     func loadCurrentPage() async {
+        guard !isTornDown else { return }
         await loadPage(currentPage)
         await downloadImageData(currentPage)
 
@@ -841,6 +950,7 @@ class ReaderViewModel {
     }
 
     func onPageChange(_ page: Int) async {
+        guard !isTornDown else { return }
         // 更新 spread 索引
         let spreadIdx = spreadIndex(for: page)
         if spreadIdx != currentSpreadIndex {
@@ -876,10 +986,10 @@ class ReaderViewModel {
     /// 1.4.1 计划 P2-A：本地文件没有"下载"这回事，不需要进度 UI、Referer、UA、
     /// H@H 换节点、EhAPI 回退那一整套网络管线。解码失败就报错，由用户手动重试。
     private func loadLocalImage(index: Int, fileURL: URL) async {
+        guard !isTornDown else { return }
         diag("loadLocalImage[\(index)]: 开始 ImageIO 解码")
-        let image = await Task.detached(priority: .userInitiated) {
-            Self.decodeLocalImage(at: fileURL)
-        }.value
+        let image = await Self.decodeLocalImageGated(at: fileURL)
+        guard !isTornDown else { return }
 
         guard let image else {
             diag("loadLocalImage[\(index)]: 解码失败")
@@ -904,6 +1014,7 @@ class ReaderViewModel {
 
     /// 下载图片数据到 NSCache，带进度追踪
     func downloadImageData(_ index: Int) async {
+        guard !isTornDown else { return }
         // 已缓存 → 直接提升到 Observable 层 (使用 gid:page 复合 key)
         let key = cacheKey(for: index)
         if let cached = Self.imageCache.object(forKey: key) {
@@ -991,14 +1102,14 @@ class ReaderViewModel {
                     self.downloadProgress[index] = 1.0
                 }
 
-                // 图片解码移到后台线程，避免阻塞 MainActor
-                let img = await Task.detached(priority: .userInitiated) {
-                    Self.downsampledImage(data: data)
-                }.value
+                // 图片解码移到后台线程（带并发闸门），避免阻塞 MainActor 或同时分配过多像素内存
+                let img = await Self.decodeDownsampledImageGated(data: data)
+                guard !isTornDown else { return }
 
                 if let img = img {
                     // 阅读时同步下载 (对齐 Android 上游 sync_download_while_reading)
                     await syncDownloadIfEnabled(index: index, data: data, url: url)
+                    guard !isTornDown else { return }
 
                     let cost = Self.decodedCost(of: img)
                     let cacheKey = self.cacheKey(for: index)
@@ -1038,9 +1149,8 @@ class ReaderViewModel {
                         url: url.absoluteString,
                         referer: GalleryActionService.siteBaseURL
                     ), !data.isEmpty,
-                       let img = await Task.detached(priority: .userInitiated, operation: {
-                           Self.downsampledImage(data: data)
-                       }).value {
+                       let img = await Self.decodeDownsampledImageGated(data: data) {
+                        guard !isTornDown else { return }
                         Self.imageCache.setObject(img, forKey: self.cacheKey(for: index), cost: Self.decodedCost(of: img))
                         await MainActor.run {
                             self.cachedImages[index] = img
@@ -1175,6 +1285,7 @@ class ReaderViewModel {
     }
 
     func loadPage(_ index: Int) async {
+        guard !isTornDown else { return }
         guard index >= 0, index < totalPages else { return }
         guard imageURLs[index] == nil else { return }
         guard !loadingPages.contains(index) else { return }
@@ -1330,6 +1441,7 @@ class ReaderViewModel {
     ///   2. 按距离排序后分批发出，保证「下一页」永远排在「下五页」前面拿到带宽
     ///   3. 每批之间检查取消，快速连翻时上一轮会被立刻中止
     func preload(around page: Int) async {
+        guard !isTornDown else { return }
         let forward = lastPreloadAnchor.map { page >= $0 } ?? true
         lastPreloadAnchor = page
 
@@ -1344,13 +1456,13 @@ class ReaderViewModel {
                 forward: forward
             )
         }
-        let ahead = window.ahead
-        let behind = window.behind
+        let ahead = memoryPressureMode ? min(window.ahead, 1) : window.ahead
+        let behind = memoryPressureMode ? min(window.behind, 1) : window.behind
         // 一批 5 页：用户打开后最先看到的 5 页必须在第一批里凑齐，
         // 否则会出现「前几页还在转圈，第 20 页已经好了」。
         // 整本模式放宽到 8 页一批：文件已在本地，IO 不是瓶颈；
-        // 但不再往上加 —— 12 路并发解码会把 CPU 打满（用户反馈的发烫之一）。
-        let batchSize = loadsEntireComic ? 8 : 5
+        // 但不再往上加 —— 多余并发解码会把 CPU 与内存峰值打满。
+        let batchSize = memoryPressureMode ? 2 : (loadsEntireComic ? 8 : 5)
 
         let lo = max(0, page - behind)
         let hi = min(totalPages - 1, page + ahead)
@@ -1369,7 +1481,7 @@ class ReaderViewModel {
         // 分批而不是一次性全丢进 TaskGroup:
         // 全量并发时第 6 页可能比第 1 页先回来，用户等的恰恰是第 1 页
         for chunk in stride(from: 0, to: candidates.count, by: batchSize) {
-            if Task.isCancelled { return }
+            if Task.isCancelled || isTornDown { return }
             // 解码字节已达上限就停手：继续塞只会触发「刚加载就被淘汰」的空转，
             // 白白烧 CPU（用户反馈的发烫，有一部分就是这个）。
             if retainedDecodedBytes >= retainedCostLimit { return }
@@ -1384,6 +1496,7 @@ class ReaderViewModel {
                     }
                 }
             }
+            guard !isTornDown else { return }
         }
     }
 

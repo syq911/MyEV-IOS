@@ -46,7 +46,8 @@ enum CommentHTML {
             let label = stripTags(ns.substring(with: match.range(at: 2)))
             var run = AttributedString(label.isEmpty ? href : label)
             if let url = URL(string: href) {
-                run.link = url
+                // 评论里可能出现 `/g/...` 这种相对链接，补全成绝对地址，否则系统无法点击
+                run.link = resolved(url)
             }
             result.append(run)
             cursor = match.range.location + match.range.length
@@ -66,10 +67,28 @@ enum CommentHTML {
         return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "")
     }
 
+    /// 把相对/协议相对链接补成绝对 URL
+    static func resolved(_ url: URL) -> URL {
+        if url.scheme != nil { return url }
+        let raw = url.absoluteString
+        let base = URL(string: "https://e-hentai.org/")!
+        if raw.hasPrefix("//") {
+            return URL(string: "https:" + raw) ?? url
+        }
+        return URL(string: raw, relativeTo: base)?.absoluteURL ?? url
+    }
+
     /// 从画廊链接解析出 GalleryInfo；非站内画廊链接返回 nil。
     /// 形如 https://e-hentai.org/g/<gid>/<token>/ 或 https://exhentai.org/g/<gid>/<token>/
+    /// 也兼容相对链接（`/g/<gid>/<token>/`）与带 query / fragment 的链接。
     static func galleryInfo(from url: URL) -> GalleryInfo? {
-        let parts = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
+        let resolvedURL = resolved(url)
+        guard let host = resolvedURL.host?.lowercased(),
+              host == "e-hentai.org" || host.hasSuffix(".e-hentai.org")
+                || host == "exhentai.org" || host.hasSuffix(".exhentai.org") else {
+            return nil
+        }
+        let parts = resolvedURL.pathComponents.filter { $0 != "/" && !$0.isEmpty }
         guard let gIndex = parts.firstIndex(of: "g"),
               parts.count > gIndex + 2,
               let gid = Int64(parts[gIndex + 1]) else { return nil }

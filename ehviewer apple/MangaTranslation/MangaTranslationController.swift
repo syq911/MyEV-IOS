@@ -171,10 +171,21 @@ final class MangaTranslationController {
         trimRendered(gid: gid, around: currentPage)
     }
 
+    /// 收到系统内存警告：只保留当前页附近的译文整页图，释放其余渲染结果
+    func handleMemoryWarning(gid: Int64, visiblePage: Int?) {
+        let page = visiblePage ?? self.visiblePage
+        guard let page else {
+            images.removeAll()
+            renderedSignature.removeAll()
+            return
+        }
+        trimRendered(gid: gid, around: page, behind: 1, ahead: 1)
+    }
+
     /// 清掉离当前页太远的**已渲染整页图**（磁盘缓存与文本行缓存不动）
-    private func trimRendered(gid: Int64, around page: Int) {
+    private func trimRendered(gid: Int64, around page: Int, behind: Int = 8, ahead: Int = 40) {
         let prefix = "\(gid):"
-        let keep = (page - 8)...(page + 40)
+        let keep = (page - behind)...(page + ahead)
 
         func pageIndex(_ key: String) -> Int? {
             guard key.hasPrefix(prefix) else { return nil }

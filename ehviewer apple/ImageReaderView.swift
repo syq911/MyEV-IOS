@@ -196,8 +196,16 @@ struct ImageReaderView: View {
         #endif
         .onAppear(perform: setupReader)
         .onDisappear(perform: cleanupReader)
+        #if os(iOS)
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            guard !vm.isTornDown else { return }
+            translate.handleMemoryWarning(gid: vm.gid, visiblePage: vm.currentPage)
+            vm.handleMemoryWarning()
+        }
+        #endif
         // 翻页时把新进入预加载窗口的页补进翻译队列（连续翻译模式下）
         .onChange(of: vm.currentPage) { _, page in
+            guard !vm.isTornDown else { return }
             translate.onVisiblePageChanged(gid: vm.gid, currentPage: page, preloaded: vm.cachedImages)
             // 本地漫画：把进度回调给书库（在线画廊由记录历史负责）
             onLocalProgress?(page)
@@ -206,6 +214,7 @@ struct ImageReaderView: View {
         // 于是它永远进不了翻译队列，明明缓存里有译文却一直显示原图）。
         // 解码缓存数量一变就再确认一次当前页 —— 幂等，代价只是一次查表。
         .onChange(of: vm.cachedImages.count) { _, _ in
+            guard !vm.isTornDown else { return }
             translate.prioritizeVisible(gid: vm.gid, currentPage: vm.currentPage, preloaded: vm.cachedImages)
         }
         // Apple 端上翻译：configuration 非 nil 时由系统提供 session 执行
@@ -448,6 +457,9 @@ struct ImageReaderView: View {
         pageChangeTask?.cancel()
         translate.clear(gid: vm.gid)
         saveReadingProgress()
+        // ★ 关键：退出后旧阅读器的后台预取/解码还在跑会继续持有整本解码图，
+        //   连续读几本就会叠加到 Jetsam 闪退/黑页。这里必须取消任务并清空缓存。
+        vm.tearDown()
     }
 
     /// Fix F2-2: 只有真正打开阅读器才计入历史 (从 GalleryDetailViewModel.loadDetail 迁移至此)

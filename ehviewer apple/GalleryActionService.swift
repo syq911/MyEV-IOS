@@ -88,7 +88,27 @@ final class GalleryActionService {
 
     /// 快速下载 (Fix A-1: 已失败/已暂停的任务允许重新启动)
     func startDownload(gallery: GalleryInfo) async {
-        await DownloadManager.shared.startDownload(gallery: gallery)
+        // 兜底：从评论链接/旧历史进入时拿到的 GalleryInfo 可能没有标题与页数，
+        // 直接建任务会得到 0 页的「Untitled」空下载。这里先向详情接口补齐完整信息，
+        // 补不齐（真的 0 页/网络失败）就不创建空任务。
+        var target = gallery
+        if target.pages <= 0 || (target.title == nil && target.titleJpn == nil) {
+            let url = galleryURL(gid: target.gid, token: target.token)
+            if let detail = try? await EhAPI.shared.getGalleryDetail(url: url) {
+                GalleryCache.shared.putDetail(detail)
+                var info = detail.info
+                if info.gid == 0 { info.gid = target.gid }
+                if info.token.isEmpty { info.token = target.token }
+                if info.pages > 0 {
+                    target = info
+                }
+            }
+        }
+        guard target.pages > 0 else {
+            debugLog("[GalleryActionService] 拒绝创建 0 页下载任务 gid=\(gallery.gid)")
+            return
+        }
+        await DownloadManager.shared.startDownload(gallery: target)
         // 让各列表行的下载角标尽快刷新
         LibraryStatusStore.shared.refreshSoon()
         // 有下载任务时立刻向系统登记后台处理任务：

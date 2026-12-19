@@ -187,7 +187,7 @@ struct GalleryDetailView: View {
         }
         #if os(macOS)
         .onReceive(NotificationCenter.default.publisher(for: .downloadGallery)) { _ in
-            Task { await vm.startDownload(gallery: gallery) }
+            Task { await vm.startDownload(gallery: displayGallery) }
         }
         .onReceive(NotificationCenter.default.publisher(for: .favoriteGallery)) { _ in
             if vm.isFavorited {
@@ -204,7 +204,7 @@ struct GalleryDetailView: View {
         #endif
         .sheet(isPresented: $showRatingSheet) {
             RatingSheet(
-                currentRating: vm.displayRating ?? gallery.rating,
+                currentRating: vm.displayRating ?? displayGallery.rating,
                 onRate: { rating in
                     Task { await vm.rateGallery(gid: gallery.gid, token: gallery.token, rating: rating) }
                 }
@@ -230,11 +230,11 @@ struct GalleryDetailView: View {
         ) {
             Button("仍然下载") {
                 Haptics.impact()
-                Task { await vm.startDownload(gallery: gallery) }
+                Task { await vm.startDownload(gallery: displayGallery) }
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("这本共 \(vm.detail?.info.pages ?? gallery.pages) 页，下载会消耗蜂窝数据。可以在设置里关掉这个提醒。")
+            Text("这本共 \(displayGallery.pages) 页，下载会消耗蜂窝数据。可以在设置里关掉这个提醒。")
         }
         // 下载中/等待中 → 确认取消任务（紧凑底部弹窗，仅用于防误触）
         .confirmationDialog(
@@ -274,12 +274,24 @@ struct GalleryDetailView: View {
         }
     }
 
+    /// 页面展示/操作使用的画廊信息。
+    ///
+    /// 从评论区链接进入时传进来的 `gallery` 只有 gid + token（没有标题、封面、页数），
+    /// 直接用它渲染就会出现「Untitled + 0 页 + 空白封面」，下载也会创建 0 页空任务。
+    /// 详情加载完成后一律以 `detail.info` 为准。
+    private var displayGallery: GalleryInfo {
+        guard var info = vm.detail?.info else { return gallery }
+        if info.gid == 0 { info.gid = gallery.gid }
+        if info.token.isEmpty { info.token = gallery.token }
+        return info
+    }
+
     // MARK: - Header
 
     private var headerSection: some View {
         HStack(alignment: .top, spacing: 14) {
             // 封面
-            CachedAsyncImage(url: URL(string: gallery.thumb ?? "")) { img in
+            CachedAsyncImage(url: URL(string: displayGallery.thumb ?? "")) { img in
                 img.resizable().aspectRatio(contentMode: .fill)
             } placeholder: {
                 Color(.secondarySystemBackground)
@@ -290,24 +302,24 @@ struct GalleryDetailView: View {
             VStack(alignment: .leading, spacing: 6) {
                 // 根据设置显示日文/中文或英文标题 (对齐 Android EhUtils.getSuitableTitle)
                 // 标题可复制：长按走系统文本选择，或长按选「复制标题」一键复制整条标题
-                Text(gallery.suitableTitle(preferJpn: AppSettings.shared.showJpnTitle))
+                Text(displayGallery.suitableTitle(preferJpn: AppSettings.shared.showJpnTitle))
                     .font(.headline)
                     .lineLimit(4)
                     .textSelection(.enabled)
                     .contextMenu {
                         Button {
-                            copyToPasteboard(gallery.suitableTitle(preferJpn: AppSettings.shared.showJpnTitle))
+                            copyToPasteboard(displayGallery.suitableTitle(preferJpn: AppSettings.shared.showJpnTitle))
                         } label: {
                             Label("复制标题", systemImage: "doc.on.doc")
                         }
-                        if let jpn = gallery.titleJpn, !jpn.isEmpty {
+                        if let jpn = displayGallery.titleJpn, !jpn.isEmpty {
                             Button {
                                 copyToPasteboard(jpn)
                             } label: {
                                 Label("复制日文标题", systemImage: "doc.on.doc")
                             }
                         }
-                        if let eng = gallery.title, !eng.isEmpty {
+                        if let eng = displayGallery.title, !eng.isEmpty {
                             Button {
                                 copyToPasteboard(eng)
                             } label: {
@@ -316,29 +328,29 @@ struct GalleryDetailView: View {
                         }
                     }
 
-                if let uploader = gallery.uploader {
+                if let uploader = displayGallery.uploader {
                     uploaderButton(uploader)
                 }
 
                 Spacer(minLength: 0)
 
                 // 分类标签
-                Text(gallery.category.name)
+                Text(displayGallery.category.name)
                     .font(.caption.bold())
                     .foregroundStyle(.white)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(gallery.category.color)
+                    .background(displayGallery.category.color)
                     .clipShape(RoundedRectangle(cornerRadius: 4))
 
                 // 评分 (可点击)
                 HStack(spacing: 4) {
                     ForEach(0..<5) { i in
-                        Image(systemName: ratingIcon(index: i, rating: vm.displayRating ?? gallery.rating))
+                        Image(systemName: ratingIcon(index: i, rating: vm.displayRating ?? displayGallery.rating))
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }
-                    Text(String(format: "%.2f", vm.displayRating ?? gallery.rating))
+                    Text(String(format: "%.2f", vm.displayRating ?? displayGallery.rating))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -355,7 +367,7 @@ struct GalleryDetailView: View {
                         .foregroundStyle(.secondary)
                 }
                 HStack(spacing: 12) {
-                    Label("\(gallery.pages) 页", systemImage: "doc")
+                    Label("\(displayGallery.pages) 页", systemImage: "doc")
                     if let size = vm.size {
                         Label(size, systemImage: "internaldrive")
                     }
@@ -440,7 +452,7 @@ struct GalleryDetailView: View {
                 vm.readerLaunchItem = ReaderLaunchItem(
                     gid: gallery.gid,
                     token: gallery.token,
-                    pages: vm.detail?.info.pages ?? gallery.pages,
+                    pages: displayGallery.pages,
                     previewSet: vm.detail?.previewSet,
                     initialPage: nil
                 )
@@ -455,7 +467,7 @@ struct GalleryDetailView: View {
                 } else {
                     let defaultSlot = AppSettings.shared.defaultFavSlot
                     if defaultSlot == -1 {
-                        vm.addLocalFavorite(gallery: gallery)
+                        vm.addLocalFavorite(gallery: displayGallery)
                     } else if defaultSlot >= 0 && defaultSlot <= 9 {
                         Task { await vm.addFavorite(gid: gallery.gid, token: gallery.token, slot: defaultSlot) }
                     } else {
@@ -484,7 +496,7 @@ struct GalleryDetailView: View {
                     showCellularWarning = true
                 } else {
                     Haptics.impact()
-                    Task { await vm.startDownload(gallery: gallery) }
+                    Task { await vm.startDownload(gallery: displayGallery) }
                 }
             }
             Divider().frame(height: 32)
@@ -517,7 +529,7 @@ struct GalleryDetailView: View {
                     showFavoritePicker = false
                     if slot == -1 {
                         // 本地收藏 (对齐 Android FAV_CAT_LOCAL)
-                        vm.addLocalFavorite(gallery: gallery)
+                        vm.addLocalFavorite(gallery: displayGallery)
                     } else {
                         Task { await vm.addFavorite(gid: gallery.gid, token: gallery.token, slot: slot) }
                     }
@@ -671,7 +683,7 @@ struct GalleryDetailView: View {
                 Spacer()
                 // 内联分页：首屏第 1 页，下滑自动补下一页（每次约 20 张），不再跳转「查看全部预览」
                 if vm.previewPages > 1 {
-                    Text("共 \(vm.detail?.info.pages ?? gallery.pages) 张 · 下滑加载更多")
+                    Text("共 \(displayGallery.pages) 张 · 下滑加载更多")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -748,7 +760,7 @@ struct GalleryDetailView: View {
             vm.readerLaunchItem = ReaderLaunchItem(
                 gid: gallery.gid,
                 token: gallery.token,
-                pages: vm.detail?.info.pages ?? gallery.pages,
+                pages: displayGallery.pages,
                 previewSet: vm.detail?.previewSet,
                 initialPage: preview.position
             )
@@ -1140,11 +1152,27 @@ class GalleryDetailViewModel {
     }
 
     func startDownload(gallery: GalleryInfo) async {
-        await GalleryActionService.shared.startDownload(gallery: gallery)
-        let state = await DownloadManager.shared.getTaskState(gid: gallery.gid)
+        // 优先用详情页已加载的完整信息；从评论链接等入口进来时 gallery 可能只有 gid/token
+        var target = detail?.info ?? gallery
+        if target.pages <= 0 || (target.title == nil && target.titleJpn == nil) {
+            if detail == nil && !isLoading {
+                await loadDetail(gid: gallery.gid, token: gallery.token)
+            }
+            if let info = detail?.info { target = info }
+        }
+        if target.gid == 0 { target.gid = gallery.gid }
+        if target.token.isEmpty { target.token = gallery.token }
+        guard target.pages > 0 else {
+            if errorMessage == nil {
+                errorMessage = "画廊详情尚未加载，无法开始下载"
+            }
+            return
+        }
+        await GalleryActionService.shared.startDownload(gallery: target)
+        let state = await DownloadManager.shared.getTaskState(gid: target.gid)
         self.downloadState = state
         // Fix F3-4: 开始下载后启动轮询
-        startDownloadPollingIfNeeded(gid: gallery.gid)
+        startDownloadPollingIfNeeded(gid: target.gid)
     }
 
     /// 取消/删除下载：移除任务并删除已下载文件，防止残留占用空间

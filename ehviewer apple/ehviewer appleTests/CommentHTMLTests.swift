@@ -48,5 +48,22 @@ struct CommentHTMLTests {
         #expect(CommentHTML.galleryInfo(from: URL(string: "https://example.com/foo")!) == nil)
         // g 段后缺少 token → nil
         #expect(CommentHTML.galleryInfo(from: URL(string: "https://e-hentai.org/g/123/")!) == nil)
+        // 非画廊站点的同形路径不应被当成站内画廊
+        #expect(CommentHTML.galleryInfo(from: URL(string: "https://example.com/g/123/abcdefghij/")!) == nil)
+    }
+
+    /// 评论里的真实链接常带 query / fragment，或写成相对路径
+    @Test func parsesGalleryURLVariants() {
+        let withQuery = CommentHTML.galleryInfo(from: URL(string: "https://e-hentai.org/g/4167112/9d3d7c1e5a/?p=2#comments")!)
+        #expect(withQuery?.gid == 4167112)
+        #expect(withQuery?.token == "9d3d7c1e5a")
+
+        let relative = CommentHTML.galleryInfo(from: URL(string: "/g/4167112/9d3d7c1e5a/")!)
+        #expect(relative?.gid == 4167112)
+        #expect(relative?.token == "9d3d7c1e5a")
+
+        let protocolRelative = CommentHTML.galleryInfo(from: URL(string: "//exhentai.org/g/4167112/9d3d7c1e5a/")!)
+        #expect(protocolRelative?.gid == 4167112)
+        #expect(protocolRelative?.token == "9d3d7c1e5a")
     }
 }

@@ -444,4 +444,53 @@ struct PaginationAndSearchTests {
         #expect(!viewModel.loadsEntireComic, "默认不开整本加载")
         #expect(viewModel.retentionRadius == ReaderViewModel.maxPreloadAhead + 4)
     }
+
+// MARK: - 常驻解码内存预算（防止整本加载叠加导致 Jetsam / 黑页）
+
+struct ReaderMemoryBudgetTests {
+
+    private let MB = 1024 * 1024
+
+    @Test func wholeComicLimitScalesWithDeviceMemory() {
+        // 12GB 设备：不再放宽到 2.5GB，硬顶 768MB
+        #expect(ReaderViewModel.wholeComicRetainedLimit(physicalMemory: UInt64(12) * 1024 * MB) == 768 * MB)
+        // 8GB 设备：8GB/12 ≈ 682MB
+        let eightGB = ReaderViewModel.wholeComicRetainedLimit(physicalMemory: UInt64(8) * 1024 * MB)
+        #expect(eightGB > 600 * MB && eightGB < 768 * MB)
+        // 4GB 设备：约 341MB
+        let fourGB = ReaderViewModel.wholeComicRetainedLimit(physicalMemory: UInt64(4) * 1024 * MB)
+        #expect(fourGB > 300 * MB && fourGB < 400 * MB)
+        // 极小内存设备：不低于 192MB 下限，也不超过硬顶
+        #expect(ReaderViewModel.wholeComicRetainedLimit(physicalMemory: UInt64(1) * 1024 * MB) == 192 * MB)
+        #expect(ReaderViewModel.wholeComicRetainedLimit(physicalMemory: UInt64(64) * 1024 * MB) == 768 * MB)
+    }
+
+    @Test @MainActor func tearDownClearsDecodedPagesAndStopsFurtherWrites() async {
+        let vm = ReaderViewModel()
+        vm.totalPages = 3
+        // 用纯色小图模拟已解码页（不依赖磁盘文件）
+        let ctx = CGContext(
+            data: nil, width: 4, height: 4,
+            bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        ctx.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
+        let cgImage = ctx.makeImage()!
+        #if canImport(UIKit)
+        let img = UIImage(cgImage: cgImage)
+        #else
+        let img = NSImage(cgImage: cgImage, size: NSSize(width: 4, height: 4))
+        #endif
+        vm.cachedImages[0] = img
+        vm.imageURLs[0] = "file:///tmp/a.jpg"
+
+        vm.tearDown()
+
+        #expect(vm.isTornDown)
+        #expect(vm.cachedImages.isEmpty)
+        #expect(vm.imageURLs.isEmpty)
+    }
+}
 }
