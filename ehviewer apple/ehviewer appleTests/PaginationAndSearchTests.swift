@@ -449,20 +449,20 @@ struct PaginationAndSearchTests {
 
 struct ReaderMemoryBudgetTests {
 
-    private let MB = 1024 * 1024
+    private let MB: UInt64 = 1024 * 1024
 
     @Test func wholeComicLimitScalesWithDeviceMemory() {
         // 12GB 设备：不再放宽到 2.5GB，硬顶 768MB
-        #expect(ReaderViewModel.wholeComicRetainedLimit(physicalMemory: UInt64(12) * 1024 * MB) == 768 * MB)
+        #expect(ReaderViewModel.wholeComicRetainedLimit(physicalMemory: 12 * 1024 * MB) == Int(768 * MB))
         // 8GB 设备：8GB/12 ≈ 682MB
-        let eightGB = ReaderViewModel.wholeComicRetainedLimit(physicalMemory: UInt64(8) * 1024 * MB)
-        #expect(eightGB > 600 * MB && eightGB < 768 * MB)
+        let eightGB = ReaderViewModel.wholeComicRetainedLimit(physicalMemory: 8 * 1024 * MB)
+        #expect(eightGB > Int(600 * MB) && eightGB < Int(768 * MB))
         // 4GB 设备：约 341MB
-        let fourGB = ReaderViewModel.wholeComicRetainedLimit(physicalMemory: UInt64(4) * 1024 * MB)
-        #expect(fourGB > 300 * MB && fourGB < 400 * MB)
+        let fourGB = ReaderViewModel.wholeComicRetainedLimit(physicalMemory: 4 * 1024 * MB)
+        #expect(fourGB > Int(300 * MB) && fourGB < Int(400 * MB))
         // 极小内存设备：不低于 192MB 下限，也不超过硬顶
-        #expect(ReaderViewModel.wholeComicRetainedLimit(physicalMemory: UInt64(1) * 1024 * MB) == 192 * MB)
-        #expect(ReaderViewModel.wholeComicRetainedLimit(physicalMemory: UInt64(64) * 1024 * MB) == 768 * MB)
+        #expect(ReaderViewModel.wholeComicRetainedLimit(physicalMemory: 1 * 1024 * MB) == Int(192 * MB))
+        #expect(ReaderViewModel.wholeComicRetainedLimit(physicalMemory: 64 * 1024 * MB) == Int(768 * MB))
     }
 
     @Test @MainActor func tearDownClearsDecodedPagesAndStopsFurtherWrites() async {
